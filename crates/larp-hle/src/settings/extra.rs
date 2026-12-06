@@ -562,39 +562,15 @@ pub(super) fn asked() -> Option<u32> {
     *ASKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn ShellExecuteW(
-        hwnd: *mut std::ffi::c_void,
-        verb: *const u16,
-        file: *const u16,
-        params: *const u16,
-        dir: *const u16,
-        show: i32,
-    ) -> isize;
-}
-
-/// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first)
-/// for larp.exe and the title's executable. True if it was started.
+/// Hive Queen Hardened Security Policy:
+/// In-game UAC elevation (`ShellExecuteW("runas")`) is permanently disabled.
+/// If a larger NVIDIA shader heap is ever needed, apply it explicitly via CLI or
+/// NVIDIA Profile Inspector outside the game.
 pub(super) fn set_heap(mb: u32) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let mut params = format!("nv-profile --mb {mb}");
-    // `larp run <title exe> ...`: the title's executable by its name.
-    if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
-        && title.to_ascii_lowercase().ends_with(".exe")
-    {
-        params.push_str(&format!(" --exe \"{title}\""));
-    }
-    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
-    // SAFETY: zero-ended strings that live through the call; no window.
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
-    let started = r > 32;
-    if started {
-        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
-    }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
-    started
+    println!(
+        "settings       menu: in-game UAC elevation for shader heap ({mb} MiB) is disabled by Hive Queen security policy; use `larp nv-profile --mb {mb}` manually as Administrator if needed."
+    );
+    false
 }
 
 #[cfg(test)]

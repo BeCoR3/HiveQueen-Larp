@@ -1,9 +1,10 @@
-//! `larp nv-profile`: NVIDIA's shader heap for the game, through the driver's own profiles.
+//! `larp nv-profile`: Read-only NVIDIA shader heap status query (`0x001ABC0F`).
 //!
-//! Ported from Darner (`nvprofile.rs`, GPL-3.0-or-later).
-//! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default.
-//! Setting `0x001ABC0F` to 1024 or 2048 MiB prevents `0x887A0005` (`-2005270523`) Device Lost
-//! crashes without needing NVIDIA Profile Inspector manually.
+//! Hive Queen Hardened Policy:
+//! This binary is strictly READ-ONLY for NVIDIA driver profiles. All driver-write
+//! NVAPI symbols (`SaveSettings`, `CreateProfile`, `DeleteProfile`, `CreateApplication`,
+//! `SetSetting`) have been removed. If you need a 1024/2048 MiB shader heap for
+//! `larp.exe`, configure `0x001ABC0F` manually via NVIDIA Profile Inspector.
 
 use std::ffi::c_void;
 
@@ -11,33 +12,13 @@ use anyhow::{Context, Result, bail};
 
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
-/// Our profile's name.
-pub const PROFILE: &str = "Larp (shader heap)";
-/// The sizes offered, MiB.
-pub const SIZES_MB: [u32; 2] = [1024, 2048];
 
 const UNICODE_LEN: usize = 2048;
 type Unicode = [u16; UNICODE_LEN];
 
 const OK: i32 = 0;
 const SETTING_NOT_FOUND: i32 = -160;
-const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
-const INVALID_USER_PRIVILEGE: i32 = -137;
-
-/// What a refused write of the driver's settings says to the user: NvAPI
-/// answers [`INVALID_USER_PRIVILEGE`] outside an administrator prompt, and
-/// depending on the driver it does so already at the first write (setting,
-/// profile, application), not only when the session is saved.
-fn write_failed(call: &str, status: i32) -> anyhow::Error {
-    if status == INVALID_USER_PRIVILEGE {
-        anyhow::anyhow!(
-            "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
-        )
-    } else {
-        anyhow::anyhow!("{call} failed ({status})")
-    }
-}
 
 const fn version<T>(v: u32) -> u32 {
     size_of::<T>() as u32 | (v << 16)
@@ -97,11 +78,7 @@ fn zeroed<T>() -> Box<T> {
     unsafe { Box::new(std::mem::zeroed()) }
 }
 
-pub fn bytes_of(mb: u32) -> u32 {
-    mb << 20
-}
-
-/// Capture the real executable before `LARP_HOST_NAME` masks it for mods.
+/// Capture the real executable name (read-only).
 pub fn own_name() -> String {
     std::env::current_exe()
         .ok()
@@ -131,83 +108,14 @@ pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     names
 }
 
-/// NvAPI only promises the profile used at launch for a fully qualified path.
-/// Its application key is a NUL-terminated NvAPI_UnicodeString, not a Win32 device path.
-fn lookup_name(exe: &str) -> Result<String> {
-    use std::path::{Component, Path, Prefix};
-
-    let mut name = exe.replace('/', "\\");
-    if name.starts_with(r"\\?\") && name.split('\\').any(|part| part.ends_with(['.', ' '])) {
-        bail!("stripping the verbatim path prefix would change the executable name");
-    }
-    let path = Path::new(&name);
-    match path.components().next() {
-        Some(Component::Prefix(p)) if path.is_absolute() => match p.kind() {
-            Prefix::VerbatimDisk(_) => name.replace_range(..4, ""),
-            Prefix::VerbatimUNC(_, _) => name.replace_range(..8, r"\\"),
-            Prefix::Disk(_) | Prefix::UNC(_, _) => (),
-            _ => bail!("not a DOS or UNC executable path"),
-        },
-        Some(Component::Normal(_)) if !name.contains(['\\', ':']) => {
-            if !name.to_ascii_lowercase().ends_with(".exe") {
-                name.push_str(".exe");
-            }
-        }
-        _ => bail!("use a full executable path or a bare executable name"),
-    }
-    if name.contains('\0') || name.encode_utf16().count() >= UNICODE_LEN {
-        bail!("executable name does not fit the driver's {UNICODE_LEN}-unit NUL-terminated string");
-    }
-    Ok(name)
-}
-
-pub fn own_path() -> Result<String> {
-    let path = std::env::current_exe()?;
-    lookup_name(path.to_str().context("executable path is not valid Unicode")?)
-}
-
-fn status_names(own: &str, extra: &[String]) -> Result<Vec<String>> {
-    let mut names = vec![lookup_name(own)?];
-    for exe in extra {
-        let name = lookup_name(exe)?;
-        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-            names.push(name);
-        }
-    }
-    Ok(names)
-}
-
 type Session = *mut c_void;
 type Handle = *mut c_void;
-
-struct MatchedApp {
-    profile: Handle,
-    name: String,
-}
-
-/// Keep the path's match even if the basename used by `install` is ambiguous.
-fn effective_application(
-    exe: &str,
-    mut find: impl FnMut(&str) -> Result<Option<MatchedApp>>,
-) -> Result<(Option<MatchedApp>, bool)> {
-    let effective = find(exe)?;
-    let same_profile = exe.rsplit_once('\\').is_none_or(|(_, bare)| {
-        find(bare).is_ok_and(|other| other.map(|a| a.profile) == effective.as_ref().map(|a| a.profile))
-    });
-    Ok((effective, same_profile))
-}
 
 struct Api {
     create_session: unsafe extern "C" fn(*mut Session) -> i32,
     destroy_session: unsafe extern "C" fn(Session) -> i32,
     load_settings: unsafe extern "C" fn(Session) -> i32,
-    save_settings: unsafe extern "C" fn(Session) -> i32,
-    find_profile: unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
-    create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
-    delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
-    create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
     find_application: unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32,
-    set_setting: unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
     get_setting: unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
     get_profile_info: unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
 }
@@ -250,13 +158,7 @@ impl Api {
                 create_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Session) -> i32>(get(0x0694_D52E, "NvAPI_DRS_CreateSession")?),
                 destroy_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xDAD9_CFF8, "NvAPI_DRS_DestroySession")?),
                 load_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0x375D_BD6B, "NvAPI_DRS_LoadSettings")?),
-                save_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
-                find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
-                create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
-                delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
-                create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
                 find_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle, *mut Application) -> i32>(get(0xEEE5_66B2, "NvAPI_DRS_FindApplicationByName")?),
-                set_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32>(get(0x577D_D202, "NvAPI_DRS_SetSetting")?),
                 get_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32>(get(0x73BF_8338, "NvAPI_DRS_GetSetting")?),
                 get_profile_info: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32>(get(0x61CD_6FD6, "NvAPI_DRS_GetProfileInfo")?),
             })
@@ -285,52 +187,16 @@ impl Drs {
         Ok(drs)
     }
 
-    fn find_profile(&self, name: &str) -> Result<Option<Handle>> {
-        let name = unicode(name);
-        let mut handle: Handle = std::ptr::null_mut();
-        match unsafe { (self.api.find_profile)(self.session, name.as_ptr(), &mut handle) } {
-            OK => Ok(Some(handle)),
-            PROFILE_NOT_FOUND => Ok(None),
-            status => bail!("NvAPI_DRS_FindProfileByName failed ({status})"),
-        }
-    }
-
-    fn application(&self, exe: &str) -> Result<Option<MatchedApp>> {
+    fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
         let name = unicode(exe);
         let mut handle: Handle = std::ptr::null_mut();
         let mut app = zeroed::<Application>();
         app.version = version::<Application>(1);
         match unsafe { (self.api.find_application)(self.session, name.as_ptr(), &mut handle, &mut *app) } {
-            OK => Ok(Some(MatchedApp { profile: handle, name: from_unicode(&app.app_name) })),
+            OK => Ok(Some((handle, self.profile_name(handle)?))),
             EXECUTABLE_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_FindApplicationByName({exe}) failed ({status})"),
         }
-    }
-
-    fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
-        self.application(exe)?.map(|a| Ok((a.profile, self.profile_name(a.profile)?))).transpose()
-    }
-
-    fn report_heap(&self, exe: &str, label: Option<&str>) -> Result<(Option<u32>, bool)> {
-        let (app, same_profile) = effective_application(exe, |key| self.application(key))?;
-        // A basename status row may be used to verify --mb, but never for a different profile.
-        let label = label.unwrap_or_else(|| if same_profile { exe.rsplit('\\').next().unwrap_or(exe) } else { exe });
-        let bytes = if let Some(app) = app {
-            let name = self.profile_name(app.profile)?;
-            let bytes = self.heap(app.profile)?;
-            println!(
-                "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}",
-                app.name, describe(bytes)
-            );
-            bytes
-        } else {
-            println!("{label}: in no profile, shader heap not set (the driver's 512 MiB); lookup \"{exe}\"");
-            None
-        };
-        if !same_profile {
-            eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
-        }
-        Ok((bytes.map(|b| b >> 20), same_profile))
     }
 
     fn profile_name(&self, handle: Handle) -> Result<String> {
@@ -356,59 +222,6 @@ impl Drs {
             status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
         }
     }
-
-    fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
-        let mut setting = zeroed::<Setting>();
-        setting.version = version::<Setting>(1);
-        setting.id = SHADER_HEAP_SETTING;
-        setting.kind = 0; // NVDRS_DWORD_TYPE
-        setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
-        let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
-        if status != OK {
-            return Err(write_failed("NvAPI_DRS_SetSetting", status));
-        }
-        Ok(())
-    }
-
-    fn create_profile(&self, name: &str) -> Result<Handle> {
-        let mut profile = zeroed::<Profile>();
-        profile.version = version::<Profile>(1);
-        profile.name = *unicode(name);
-        let mut handle: Handle = std::ptr::null_mut();
-        let status = unsafe { (self.api.create_profile)(self.session, &mut *profile, &mut handle) };
-        if status != OK {
-            return Err(write_failed("NvAPI_DRS_CreateProfile", status));
-        }
-        Ok(handle)
-    }
-
-    fn add_app(&self, profile: Handle, exe: &str) -> Result<()> {
-        let mut app = zeroed::<Application>();
-        app.version = version::<Application>(1);
-        app.app_name = *unicode(exe);
-        app.friendly_name = *unicode(exe);
-        let status = unsafe { (self.api.create_application)(self.session, profile, &mut *app) };
-        if status != OK {
-            let call = format!("NvAPI_DRS_CreateApplication({exe})");
-            return Err(write_failed(&call, status));
-        }
-        Ok(())
-    }
-
-    fn delete_profile(&self, profile: Handle) -> Result<()> {
-        let status = unsafe { (self.api.delete_profile)(self.session, profile) };
-        if status != OK {
-            return Err(write_failed("NvAPI_DRS_DeleteProfile", status));
-        }
-        Ok(())
-    }
-
-    fn save(&self) -> Result<()> {
-        match unsafe { (self.api.save_settings)(self.session) } {
-            OK => Ok(()),
-            status => Err(write_failed("NvAPI_DRS_SaveSettings", status)),
-        }
-    }
 }
 
 impl Drop for Drs {
@@ -424,137 +237,57 @@ fn describe(value: Option<u32>) -> String {
     }
 }
 
-pub fn status(extra: &[String]) -> Result<()> {
-    let names = status_names(&own_path()?, extra)?;
+pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
-    for exe in names {
-        drs.report_heap(&exe, None)?;
-    }
-    Ok(())
-}
-
-/// Effective heap in MiB (unset means driver default), and whether a basename write targets it.
-/// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
-pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
-    let drs = Drs::open().ok()?;
-    match exe.and_then(|key| drs.report_heap(&key, Some("nvidia         effective application"))) {
-        Ok(read) => Some(read),
-        Err(error) => {
-            eprintln!("nvidia         effective shader heap unknown: {error}");
-            None
-        }
-    }
-}
-
-pub fn install(mb: u32, exes: &[String]) -> Result<()> {
-    if !SIZES_MB.contains(&mb) {
-        bail!("--mb {mb}: use 1024 or 2048");
-    }
-    let bytes = bytes_of(mb);
-    let drs = Drs::open()?;
-    let ours = match drs.find_profile(PROFILE)? {
-        Some(handle) => handle,
-        None => drs.create_profile(PROFILE)?,
-    };
-    drs.set_heap(ours, bytes)?;
     for exe in exes {
         match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
             Some((handle, name)) => {
-                drs.set_heap(handle, bytes)?;
                 println!(
-                    "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
+                    "{exe}: profile \"{name}\", shader heap {}",
+                    describe(drs.heap(handle)?)
                 );
             }
-            None => {
-                drs.add_app(ours, exe)?;
-                println!("{exe}: added to \"{PROFILE}\"");
-            }
+            None => println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)"),
         }
     }
-    drs.save()?;
-    println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
-    );
     Ok(())
 }
 
+/// Read-only path of the current executable.
+pub fn own_path() -> Result<String> {
+    let exe = std::env::current_exe().context("cannot read current executable path")?;
+    Ok(exe.to_string_lossy().into_owned())
+}
+
+/// Read-only startup query matching upstream signature: returns `Some((heap_mb, false))`
+/// when NVIDIA DRS is readable, or `None` when no NVIDIA driver is present.
+pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
+    let name = exe
+        .ok()
+        .and_then(|p| p.rsplit(['\\', '/']).next().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(own_name);
+    query_heap_mb(&name).map(|mb| (mb, false))
+}
+
+/// Read-only query for the startup advisor: returns `Some(Some(mb))` if NVIDIA
+/// driver is present and shader heap is set, `Some(None)` if NVIDIA driver is
+/// present and shader heap is still at default 512 MiB, or `None` if no NVIDIA driver.
+pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
+    let drs = Drs::open().ok()?;
+    let bytes = match drs.profile_of(exe).ok()? {
+        Some((handle, _)) => drs.heap(handle).ok()?,
+        None => None,
+    };
+    Some(bytes.map(|b| b >> 20))
+}
+
+/// Disabled by Hive Queen security policy: this fork is strictly read-only for NVIDIA DRS profiles.
+pub fn install(_mb: u32, _exes: &[String]) -> Result<()> {
+    bail!("nv-profile write operations are disabled by Hive Queen security policy (read-only status only; set 0x001ABC0F manually via NVIDIA Profile Inspector if needed)")
+}
+
+/// Disabled by Hive Queen security policy: this fork is strictly read-only for NVIDIA DRS profiles.
 pub fn remove() -> Result<()> {
-    let drs = Drs::open()?;
-    match drs.find_profile(PROFILE)? {
-        Some(handle) => {
-            drs.delete_profile(handle)?;
-            drs.save()?;
-            println!(
-                "removed the profile \"{PROFILE}\"; the driver's own settings apply again"
-            );
-        }
-        None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_distinguishes_two_installations_from_the_bare_name() {
-        let own = r"C:\Games\larp.exe";
-        let extra = [r"D:\Games\larp.exe".to_owned(), "larp.exe".to_owned()];
-        assert_eq!(status_names(own, &extra).unwrap(), [own, r"D:\Games\larp.exe", "larp.exe"]);
-        assert_eq!(exe_names(Some(own), &extra), ["larp.exe"]); // --mb still registers basenames
-    }
-
-    #[test]
-    fn driver_keys_use_dos_and_unc_paths_without_verbatim_prefixes() {
-        for (input, expected) in [
-            (r"\\?\C:\Games ü\larp.exe", r"C:\Games ü\larp.exe"),
-            ("C:/Games ü/larp.exe", r"C:\Games ü\larp.exe"),
-            (r"\\?\UNC\server\share\larp.exe", r"\\server\share\larp.exe"),
-            ("//server/share/larp.exe", r"\\server\share\larp.exe"),
-            ("runner", "runner.exe"),
-        ] {
-            assert_eq!(lookup_name(input).unwrap(), expected);
-        }
-        for invalid in [r"C:larp.exe", r"\Games\larp.exe", r"\\.\pipe\larp", r"\\?\GLOBALROOT\Device\larp", r"\\?\C:\Games.\larp.exe", "foo\0bar.exe"] {
-            assert!(lookup_name(invalid).is_err(), "{invalid:?}");
-        }
-    }
-
-    #[test]
-    fn a_driver_key_needs_room_for_its_utf16_terminator() {
-        let fits = format!("C:\\{}🦀.exe", "a".repeat(2038)); // 2047 UTF-16 units
-        assert_eq!(lookup_name(&fits).unwrap(), fits);
-        assert!(lookup_name(&format!("{fits}x")).is_err());
-    }
-
-    #[test]
-    fn the_effective_match_is_not_replaced_by_the_install_targets_match() {
-        let path = r"C:\Games\larp.exe";
-        let app = |id, name: &str| MatchedApp { profile: std::ptr::without_provenance_mut(id), name: name.to_owned() };
-        for (actual, bare, same) in [(1, 2, false), (2, 1, false), (1, 1, true), (0, 1, false), (1, 0, false), (0, 0, true)] {
-            let (found, can_install) = effective_application(path, |key| {
-                let id = if key == path { actual } else { assert_eq!(key, "larp.exe"); bare };
-                Ok((id != 0).then(|| app(id, key)))
-            }).unwrap();
-            assert_eq!(found.as_ref().map(|a| a.name.as_str()), (actual != 0).then_some(path));
-            assert_eq!(can_install, same);
-        }
-        let (found, can_install) = effective_application(path, |key| {
-            if key == path { Ok(Some(app(1, path))) } else { bail!("ambiguous basename") }
-        }).unwrap();
-        assert_eq!(found.unwrap().name, path);
-        assert!(!can_install);
-        assert!(effective_application(path, |_| bail!("effective lookup failed")).is_err());
-    }
-
-    #[test]
-    fn a_refused_write_asks_for_an_administrator_prompt() {
-        let refused = write_failed("NvAPI_DRS_SetSetting", INVALID_USER_PRIVILEGE).to_string();
-        assert!(refused.contains("administrator prompt"), "{refused}");
-        assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
-        let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
-        assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
-    }
+    bail!("nv-profile write operations are disabled by Hive Queen security policy (read-only status only; remove manually via NVIDIA Profile Inspector if needed)")
 }

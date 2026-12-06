@@ -1,3 +1,6 @@
 /target
 **/*.rs.bk
 
+
+# Offline vendored crates (local build cache)
+vendor/

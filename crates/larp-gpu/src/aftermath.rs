@@ -158,6 +158,9 @@ fn said(result: u32) -> String {
 /// why not. Before the host device is made: the library takes no device
 /// made earlier.
 pub(crate) fn enable() {
+    if std::env::var("LARP_ALLOW_DIAG_DLL").ok().as_deref() != Some("1") {
+        return;
+    }
     let Some(folder) = folder() else { return };
     if let Err(error) = std::fs::create_dir_all(folder) {
         tracing::warn!(folder = %folder.display(), %error, "Aftermath: the dumps' folder cannot be made; off");

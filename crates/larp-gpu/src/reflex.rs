@@ -240,7 +240,9 @@ fn give(wanted: u8) {
 }
 
 fn load() -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    };
     let host = crate::host::host().ok_or("no host device")?;
     if crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
@@ -256,8 +258,20 @@ fn load() -> Result<Api, String> {
         return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-    // SAFETY: a terminated name.
-    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: NUL-terminated names; load nvapi64.dll strictly from System32 on Windows to prevent CWD DLL hijacking.
+    let on_wine = unsafe {
+        let m = GetModuleHandleW(ntdll.as_ptr());
+        !m.is_null() && GetProcAddress(m, c"wine_get_version".as_ptr().cast()).is_some()
+    };
+    let module = unsafe {
+        let sys = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if sys.is_null() && on_wine {
+            LoadLibraryW(name.as_ptr())
+        } else {
+            sys
+        }
+    };
     if module.is_null() {
         return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
     }

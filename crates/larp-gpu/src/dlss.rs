@@ -802,21 +802,24 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Loads NGX's core: from the registry's folders, else by name.
+/// Loads NGX's core strictly from absolute HKLM DriverStore registry paths (no bare CWD fallback).
 fn load_core() -> Result<(usize, String), String> {
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     let mut tried = Vec::new();
-    let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
-    for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
+    let named = core_folders()
+        .into_iter()
+        .filter(|folder| std::path::Path::new(folder).is_absolute())
+        .map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
+    for path in named {
         let w = wide(&path);
-        // SAFETY: a terminated path.
-        let module = unsafe { LoadLibraryW(w.as_ptr()) };
+        // SAFETY: an absolute NUL-terminated path from HKLM registry.
+        let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
         if !module.is_null() {
             return Ok((module as usize, path));
         }
         tried.push(path);
     }
-    Err(format!("no NGX core ({})", tried.join(", ")))
+    Err(format!("no NGX core in DriverStore ({})", tried.join(", ")))
 }
 
 fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {

@@ -78,7 +78,9 @@ struct AddressWait {
 }
 
 fn address_wait() -> &'static AddressWait {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
 
     static API: OnceLock<AddressWait> = OnceLock::new();
     API.get_or_init(|| {
@@ -88,7 +90,11 @@ fn address_wait() -> &'static AddressWait {
         unsafe {
             let mut module = GetModuleHandleW(name.as_ptr());
             if module.is_null() {
-                module = LoadLibraryW(name.as_ptr());
+                module = LoadLibraryExW(
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
             }
             if module.is_null() {
                 return AddressWait { wake: None, wait: None };

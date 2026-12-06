@@ -22,7 +22,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Once, OnceLock};
 
-use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 
 #[cfg(test)]
 pub(crate) use events::MAX_QUEUE_EVENT_DEPTH;
@@ -294,8 +296,15 @@ pub(crate) fn load() {
     for name in ["WinPixGpuCapturer.dll", "WinPixTimingCapturer.dll"] {
         let path = folder.join(name);
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: a null-terminated path.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        // SAFETY: a null-terminated absolute path under %ProgramFiles%\Microsoft PIX;
+        // restrict dependent DLL search to the DLL directory and System32.
+        let module = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if module.is_null() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %path.display(), %error, "PIX (LARP_PIX): a capture library did not load");
