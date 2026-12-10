@@ -55,6 +55,7 @@ jobs:
           Copy-Item "docs/launchers/Play-SeriesS.cmd" "$stage/series-s.cmd" -Force
           Copy-Item "docs/launchers/Play-SeriesX.cmd" "$stage/series-x.cmd" -Force
           Copy-Item "LICENSE", "SECURITY.md", "FORK_CHANGES.md" "$stage/" -Force
+          if (Test-Path "CHANGELOG.md") { Copy-Item "CHANGELOG.md" "$stage/" -Force }
 
           $zip = "dist/HiveQueen-Larp-$tag-windows-x64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
@@ -65,6 +66,30 @@ jobs:
             "$zipHash  HiveQueen-Larp-$tag-windows-x64.zip"
             "$larpHash  larp.exe"
           ) | Set-Content "dist/SHA256SUMS.txt" -Encoding ASCII
+
+          $section = ""
+          if (Test-Path "CHANGELOG.md") {
+            $changelog = Get-Content "CHANGELOG.md" -Raw -Encoding UTF8
+            $escapedTag = [regex]::Escape($tag)
+            if ($changelog -match "(?ms)^## \[$escapedTag\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)") {
+              $section = $Matches[1].Trim().TrimEnd('-').Trim()
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($section)) {
+            $section = "Veja `CHANGELOG.md` e `FORK_CHANGES.md` para o resumo de mudanças e correções."
+          }
+
+          $notes = @(
+            "## HiveQueen-Larp (Hardened Fork) — $tag"
+            ""
+            $section
+            ""
+            "---"
+            "- **Launcher Oficial Recomendado:** [BeCoR3/HiveQueen-Launcher](https://github.com/BeCoR3/HiveQueen-Launcher)"
+            "- **Integridade:** Verifique o hash em `SHA256SUMS.txt` (GitHub Actions Build Provenance)."
+            "- **Base upstream & créditos:** [`larpcity/larp`](https://github.com/larpcity/larp) (`GPL-3.0-or-later`)."
+          ) -join "`n"
+          Set-Content -Path "dist/RELEASE_NOTES.md" -Value $notes -Encoding UTF8
 
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -83,11 +108,4 @@ jobs:
           files: |
             ${{ steps.pkg.outputs.zip }}
             dist/SHA256SUMS.txt
-          body: |
-            ## Hive Queen Hardened Fork (`${{ steps.pkg.outputs.tag }}`)
-
-            Built transparently on GitHub-hosted Windows runners with reproducible build provenance attestation.
-
-            - **Upstream base:** [`larpcity/larp`](https://github.com/larpcity/larp) (credited under GPL-3.0-or-later)
-            - **Security changes:** See `FORK_CHANGES.md` and `SECURITY.md` inside the repository (0 `.bat` scripts, no PEB spoofing, no silent `mods/`/`winmm.dll` autoload, read-only `nvprofile.rs`, `LoadLibraryExW` System32 hardening, `files.rs` write sandbox).
-            - **SmartScreen notice:** This open-source binary is unsigned; verify the `SHA256SUMS.txt` digest and GitHub Attestation, or compile locally from source with `cargo build --release -p larp`.
+          body_path: dist/RELEASE_NOTES.md
