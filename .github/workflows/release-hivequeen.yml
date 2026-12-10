@@ -28,8 +28,10 @@ jobs:
           }
           Write-Host "OK: 0 .bat files in repository."
 
-      - name: Setup Rust toolchain (from rust-toolchain.toml)
+      - name: Setup Rust toolchain (1.98.1)
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
 
       - name: Run security unit tests
         shell: pwsh
