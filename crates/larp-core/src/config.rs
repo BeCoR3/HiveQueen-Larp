@@ -101,7 +101,7 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/HiveQueen-Larp/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = default_base(
         std::env::var_os("LOCALAPPDATA").as_deref(),
@@ -109,7 +109,7 @@ fn default_dir(name: &str) -> Result<PathBuf> {
         std::env::var_os("HOME").as_deref(),
     )
     .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
-    Ok(base.join("larp").join(name))
+    Ok(base.join("HiveQueen-Larp").join(name))
 }
 
 /// The folder [`default_dir`] is under: `LOCALAPPDATA`, else
